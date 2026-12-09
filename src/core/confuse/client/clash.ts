@@ -1,13 +1,48 @@
 import type { ClashType } from '../../../types';
-import { fetchWithRetry } from 'cloudflare-tools';
 import { load } from 'js-yaml';
+import { fetchUpstreamText } from '../../../shared/fetch';
+
+function parseClashChunk(raw: string, index: number): ClashType {
+    let parsed: unknown;
+    try {
+        parsed = load(raw);
+    } catch {
+        throw new Error(`Invalid clash config in chunk ${index + 1}: malformed YAML`);
+    }
+
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        throw new Error(`Invalid clash config in chunk ${index + 1}: expected YAML object`);
+    }
+
+    const config = parsed as Record<string, unknown>;
+    const hasClashSection =
+        Array.isArray(config.proxies) ||
+        Array.isArray(config['proxy-groups']) ||
+        Array.isArray(config.rules);
+    if (!hasClashSection) {
+        throw new Error(`Invalid clash config in chunk ${index + 1}: missing proxies/proxy-groups/rules`);
+    }
+
+    return parsed as ClashType;
+}
+
+function hasRuleConfig(config: Record<string, any> | null | undefined): boolean {
+    if (!config) {
+        return false;
+    }
+    if (Array.isArray(config.rules) && config.rules.length > 0) {
+        return true;
+    }
+    const providers = config['rule-providers'];
+    return Boolean(providers && typeof providers === 'object' && !Array.isArray(providers) && Object.keys(providers).length > 0);
+}
 
 export class ClashClient {
     public async getConfig(urls: string[]): Promise<ClashType> {
         try {
             // 并行拉取各订阅文本以降低延迟；解析与合并在 mergeClashConfig 内逐个进行，
             // 避免同时在内存中驻留所有订阅的「解析后对象树」(Worker 内存上限 128MB)。
-            const rawConfigs = await Promise.all(urls.map(url => fetchWithRetry(url, { retries: 3 }).then(r => r.data.text())));
+            const rawConfigs = await Promise.all(urls.map(url => fetchUpstreamText(url)));
             return this.mergeClashConfig(rawConfigs);
         } catch (error: any) {
             throw new Error(`Failed to get clash config: ${error.message || error}`);
@@ -28,9 +63,9 @@ export class ClashClient {
                 return {} as ClashType;
             }
 
-            // 只有一个配置时直接解析返回
+            // 只有一个配置时直接校验并解析返回
             if (rawConfigs.length === 1) {
-                return load(rawConfigs[0]) as ClashType;
+                return parseClashChunk(rawConfigs[0], 0);
             }
 
             // 使用局部别名以便在解析后释放原始文本（不直接改写入参）
@@ -53,7 +88,7 @@ export class ClashClient {
             let keyOrder: string[] = [];
 
             for (let i = 0; i < sources.length; i++) {
-                const config = load(sources[i]) as ClashType;
+                const config = parseClashChunk(sources[i], i);
                 // 解析完立即释放原始文本，便于 GC 回收
                 sources[i] = '';
 
@@ -65,6 +100,8 @@ export class ClashClient {
                             base[key] = (config as Record<string, any>)[key];
                         }
                     }
+                } else if (!hasRuleConfig(base) && hasRuleConfig(config as Record<string, any>)) {
+                    throw new Error(`Invalid clash config in chunk 1: missing rules while chunk ${i + 1} contains rules`);
                 }
 
                 // proxies: 逐个追加（用循环而非 push(...spread)，规避超大数组的参数上限）

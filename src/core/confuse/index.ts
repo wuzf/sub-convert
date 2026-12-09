@@ -31,11 +31,19 @@ export class Confuse {
         const exclude = searchParams.get('exclude');
         this.backend = searchParams.get('backend') ?? this.backend;
 
-        const vps = vpsUrl!.split(/\||\n/).filter(Boolean);
+        if (!vpsUrl) {
+            throw new Error('Missing subscription url');
+        }
+
+        const vps = vpsUrl.split(/\||\n/).filter(Boolean);
         this.parser = new Parser(vps, [], protocol, exclude);
         this.vps = vps;
 
         await this.parser.parse(vps);
+
+        if (this.parser.urls.length === 0) {
+            throw new Error('No valid proxy nodes found from subscription source');
+        }
 
         const urlGroups = getUrlGroup(Array.from(this.parser.urls), Number(this.chunkCount));
 
@@ -57,7 +65,7 @@ export class Confuse {
     }
 
     public async getV2RayConfig(): Promise<V2RayType> {
-        return await this.v2rayClient.getConfig(this.urls, this.vps);
+        return await this.v2rayClient.getConfig(this.urls, this.vps, this.parser?.originVps);
     }
 
     get vpsStore(): VpsMap | undefined {

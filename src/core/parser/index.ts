@@ -1,7 +1,8 @@
 import type { SubType } from '../../types';
 import type { ParserType } from './types';
-import { base64Decode, fetchWithRetry } from 'cloudflare-tools';
+import { base64Decode } from 'cloudflare-tools';
 import { load } from 'js-yaml';
+import { fetchUpstreamText } from '../../shared/fetch';
 import { Convert } from '../convert';
 import { AnytlsParser } from './protocol/anytls';
 import { Hysteria2Parser } from './protocol/hysteria2';
@@ -68,7 +69,7 @@ export class Parser extends Convert {
                 }
 
                 if (v.startsWith('https://') || v.startsWith('http://')) {
-                    const subContent = await fetchWithRetry(v, { retries: 3 }).then(async r => r.data.text());
+                    const subContent = await fetchUpstreamText(v);
                     const { subType, content } = this.getSubType(subContent);
 
                     if (subType === 'base64' && content) {
@@ -86,6 +87,7 @@ export class Parser extends Convert {
                     }
                 }
             } catch {
+                console.warn('[parser] Failed to parse subscription entry');
                 continue;
             }
         }

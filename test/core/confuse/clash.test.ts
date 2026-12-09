@@ -13,6 +13,8 @@ vi.mock('cloudflare-tools', () => ({ fetchWithRetry }));
 function mockSubscriptions(subs: Record<string, Record<string, any>>): void {
     fetchWithRetry.mockImplementation((url: string) =>
         Promise.resolve({
+            ok: true,
+            status: 200,
             data: {
                 text: () => Promise.resolve(dump(subs[url]))
             }
@@ -163,5 +165,120 @@ describe('clashClient 合并逻辑', () => {
     it('请求失败时抛出带前缀的错误', async () => {
         fetchWithRetry.mockRejectedValue(new Error('network down'));
         await expect(client.getConfig(['u1'])).rejects.toThrow('Failed to get clash config');
+    });
+
+    it('首分片返回 HTTP 502（error code: 502）时必须整体报错，不能产出无规则残缺配置', async () => {
+        fetchWithRetry.mockImplementation((url: string) => {
+            if (url === 'u1') {
+                return Promise.resolve({
+                    ok: false,
+                    status: 502,
+                    data: { text: () => Promise.resolve('error code: 502') }
+                });
+            }
+            return Promise.resolve({
+                ok: true,
+                status: 200,
+                data: {
+                    text: () =>
+                        Promise.resolve(
+                            dump({
+                                mode: 'rule',
+                                proxies: [{ name: 'B', server: '2.2.2.2' }],
+                                'proxy-groups': [{ name: 'G', type: 'select', proxies: ['B'] }],
+                                rules: ['MATCH,G']
+                            })
+                        )
+                }
+            });
+        });
+
+        await expect(client.getConfig(['u1', 'u2'])).rejects.toThrow('Upstream returned HTTP 502');
+    });
+
+    it('任意后续分片返回非 2xx 时也必须报错，避免静默丢失节点', async () => {
+        fetchWithRetry.mockImplementation((url: string) => {
+            if (url === 'u2') {
+                return Promise.resolve({
+                    ok: false,
+                    status: 503,
+                    data: { text: () => Promise.resolve('service unavailable') }
+                });
+            }
+            return Promise.resolve({
+                ok: true,
+                status: 200,
+                data: {
+                    text: () =>
+                        Promise.resolve(
+                            dump({
+                                mode: 'rule',
+                                proxies: [{ name: 'A', server: '1.1.1.1' }],
+                                'proxy-groups': [{ name: 'G', type: 'select', proxies: ['A'] }],
+                                rules: ['MATCH,G']
+                            })
+                        )
+                }
+            });
+        });
+
+        await expect(client.getConfig(['u1', 'u2'])).rejects.toThrow('Upstream returned HTTP 503');
+    });
+
+    it('上游返回 HTTP 200 但内容是错误文本、空串、数组或畸形 YAML 时拒绝合并且不泄露正文', async () => {
+        for (const badBody of ['error code: 502', '', 'plain text error', '- item1\n- item2', 'a: [unclosed\nsecret-token-value']) {
+            fetchWithRetry.mockResolvedValueOnce({
+                ok: true,
+                status: 200,
+                data: { text: () => Promise.resolve(badBody) }
+            });
+            await expect(client.getConfig(['u1'])).rejects.toThrow(/Invalid clash config in chunk 1/);
+        }
+
+        fetchWithRetry.mockResolvedValueOnce({
+            ok: true,
+            status: 200,
+            data: { text: () => Promise.resolve('a: [unclosed\nsecret-token-value') }
+        });
+        await expect(client.getConfig(['u1'])).rejects.not.toThrow('secret-token-value');
+    });
+
+    it('list=true 纯 proxies 多分片与 rule-providers 配置可正常合并，不误杀', async () => {
+        mockSubscriptions({
+            u1: { proxies: [{ name: 'A', server: '1.1.1.1' }] },
+            u2: { proxies: [{ name: 'B', server: '2.2.2.2' }] }
+        });
+        const listResult = await client.getConfig(['u1', 'u2']);
+        expect(listResult.proxies.map(p => p.name)).toEqual(['A', 'B']);
+
+        mockSubscriptions({
+            u1: {
+                proxies: [{ name: 'A', server: '1.1.1.1' }],
+                'rule-providers': { cn: { type: 'http', behavior: 'domain' } }
+            },
+            u2: {
+                proxies: [{ name: 'B', server: '2.2.2.2' }],
+                rules: ['MATCH,DIRECT']
+            }
+        });
+        const providerResult = await client.getConfig(['u1', 'u2']);
+        expect(providerResult.proxies.map(p => p.name)).toEqual(['A', 'B']);
+        expect((providerResult as Record<string, any>)['rule-providers']).toHaveProperty('cn');
+    });
+
+    it('首分片缺失 rules 而后续分片含 rules 时报错，防止规则段丢失', async () => {
+        mockSubscriptions({
+            u1: {
+                proxies: [{ name: 'A', server: '1.1.1.1' }],
+                'proxy-groups': [{ name: 'G', type: 'select', proxies: ['A'] }]
+            },
+            u2: {
+                proxies: [{ name: 'B', server: '2.2.2.2' }],
+                'proxy-groups': [{ name: 'G', type: 'select', proxies: ['B'] }],
+                rules: ['MATCH,G']
+            }
+        });
+
+        await expect(client.getConfig(['u1', 'u2'])).rejects.toThrow('missing rules while chunk 2 contains rules');
     });
 });

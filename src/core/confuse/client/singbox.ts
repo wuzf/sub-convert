@@ -1,13 +1,40 @@
 import type { SingboxOutboundType, SingboxType } from '../../../types';
-import { fetchWithRetry } from 'cloudflare-tools';
-import { isJson } from '../../../shared/index';
+import { fetchUpstreamText } from '../../../shared/fetch';
 import { PsUtil } from '../../../shared/ps';
+
+function parseSingboxChunk(raw: string, index: number): SingboxType {
+    let parsed: unknown;
+    try {
+        parsed = JSON.parse(raw);
+    } catch {
+        throw new Error(`Invalid singbox config in chunk ${index + 1}: malformed JSON`);
+    }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        throw new Error(`Invalid singbox config in chunk ${index + 1}: expected JSON object`);
+    }
+    const config = parsed as Record<string, unknown>;
+    if (!Array.isArray(config.outbounds)) {
+        throw new Error(`Invalid singbox config in chunk ${index + 1}: missing outbounds`);
+    }
+    return parsed as SingboxType;
+}
+
+function hasSingboxRouteConfig(config: Record<string, any> | null | undefined): boolean {
+    const route = config?.route;
+    if (!route || typeof route !== 'object' || Array.isArray(route)) {
+        return false;
+    }
+    return (
+        (Array.isArray(route.rules) && route.rules.length > 0) ||
+        (Array.isArray(route.rule_set) && route.rule_set.length > 0)
+    );
+}
 
 export class SingboxClient {
     public async getConfig(urls: string[]): Promise<SingboxType> {
         try {
-            const result = await Promise.all(urls.map(url => fetchWithRetry(url, { retries: 3 }).then(r => r.data.text())));
-            const configs = result.filter(it => isJson(it)).map(it => JSON.parse(it)) as SingboxType[];
+            const result = await Promise.all(urls.map(url => fetchUpstreamText(url)));
+            const configs = result.map((it, index) => parseSingboxChunk(it, index));
             return this.mergeConfig(configs);
         } catch (error: any) {
             throw new Error(`Failed to get singbox config: ${error.message || error}`);
@@ -18,6 +45,14 @@ export class SingboxClient {
         try {
             if (configs.length === 0) {
                 return {};
+            }
+
+            if (!hasSingboxRouteConfig(configs[0])) {
+                for (let i = 1; i < configs.length; i++) {
+                    if (hasSingboxRouteConfig(configs[i])) {
+                        throw new Error(`Invalid singbox config in chunk 1: missing route while chunk ${i + 1} contains route`);
+                    }
+                }
             }
 
             const baseConfig = structuredClone(configs[0]);
